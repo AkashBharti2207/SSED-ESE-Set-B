@@ -217,3 +217,184 @@ Create one Grafana alert rule:
 5. HPA is not required in this Set B paper.
 6. Use the cluster's default StorageClass for PVC provisioning where available. If dynamic provisioning is unavailable, assess the PVC manifest and documented storage limitation fairly.
 7. Award marks for working, verifiable configurations rather than the mere presence of YAML files.
+
+
+---
+
+# Implementation & Monitoring Guide (Q1 & Q2)
+
+## 1. Repository Artifacts Added / Updated
+
+- **Containerization (`backend/`, `frontend/`)**
+  - `backend/Dockerfile`, `backend/.dockerignore` — Multi-stage Maven (`maven:3.9.9-eclipse-temurin-17-alpine`) + JRE 17 (`eclipse-temurin:17-jre-alpine`) image (`akashbhartii/food-ordering-backend:1.0`).
+  - `frontend/Dockerfile`, `frontend/.dockerignore`, `frontend/nginx.conf` — Multi-stage Node 20 (`ng build --configuration=production` copying `dist/food-ui/browser`) + Nginx 1.27 runtime image (`akashbhartii/food-ordering-frontend:1.0`) proxying `/api/` and `/actuator/` to `http://backend:8080`.
+- **Kubernetes Application Manifests (`k8s/`)**
+  - `k8s/00-namespace.yaml` (`food-ordering`)
+  - `k8s/01-configmap.yaml` (`food-config`: `DB_HOST`, `DB_PORT`, `DB_NAME`, `SERVER_PORT`, `SPRING_DATASOURCE_URL`)
+  - `k8s/02-secret.yaml` (`mysql-secret`: `MYSQL_USER`, `MYSQL_PASSWORD`, `MYSQL_ROOT_PASSWORD`)
+  - `k8s/03-database-pvc.yaml` (`mysql-pvc`: `ReadWriteOnce`, `1Gi`)
+  - `k8s/04-database.yaml` (`mysql` Deployment + `ClusterIP` Service on `3306`)
+  - `k8s/05-backend.yaml` (`backend` Deployment with `/health` probes + resource limits + `ClusterIP` Service `backend` on `8080`)
+  - `k8s/06-frontend.yaml` (`frontend` Deployment + `NodePort` Service `frontend` on `80` / `nodePort: 30080`)
+  - `k8s/07-ingress.yaml` (`food-ordering-ingress` routing `/` to `frontend:80`)
+- **Monitoring & Alerting (`prometheus/`, `monitoring/`, `grafana/`)**
+  - `backend/src/main/resources/application.properties` — Exposes `health,info,prometheus`, enables Kubernetes health probes, and enables `management.metrics.distribution.percentiles-histogram.http.server.requests=true`.
+  - `prometheus/prometheus.yml` — Scrapes `backend.food-ordering.svc.cluster.local:8080` at `/actuator/prometheus` every `15s`.
+  - `monitoring/k8s-prometheus-grafana.yaml` — Deploys Prometheus (`NodePort: 30090`) and Grafana (`NodePort: 30300`, pre-provisioned Prometheus datasource) into the `monitoring` namespace.
+  - `monitoring/servicemonitor.yaml` — Optional `ServiceMonitor` for clusters running `kube-prometheus-stack`.
+  - `grafana/food-ordering-dashboard.json` — Importable Grafana dashboard titled **Food Ordering Application Performance**.
+  - `grafana/alert-rule-p95-latency.json` — Reference Grafana Unified Alerting rule for `p95 latency > 1s for 2m`.
+
+---
+
+## 2. Q1 Build, Push, and Kubernetes Deployment Commands
+
+```bash
+# Build & test locally, then push images
+docker build -t akashbhartii/food-ordering-backend:1.0 ./backend
+docker build -t akashbhartii/food-ordering-frontend:1.0 ./frontend
+docker push akashbhartii/food-ordering-backend:1.0
+docker push akashbhartii/food-ordering-frontend:1.0
+
+# Deploy application to Kubernetes
+kubectl apply -f k8s/
+
+# Verify resources
+kubectl get pods,svc,pvc,ingress -n food-ordering
+```
+
+**Access URLs (depending on cluster type):**
+- **NodePort**: `http://<node-or-minikube-ip>:30080` (or `minikube service frontend -n food-ordering --url`)
+- **Ingress**: `http://<ingress-ip>/`
+- **Port-Forward**: `kubectl port-forward svc/frontend 8080:80 -n food-ordering` -> `http://localhost:8080`
+
+---
+
+## 3. Q2 Prometheus & Grafana Setup Instructions
+
+### Option A — Deploy Prometheus & Grafana Manifests (Provided)
+
+```bash
+kubectl apply -f monitoring/k8s-prometheus-grafana.yaml
+kubectl get pods,svc -n monitoring
+```
+
+- **Prometheus UI**: `http://<node-ip>:30090` (or `kubectl port-forward svc/prometheus 9090:9090 -n monitoring`)
+- **Grafana UI**: `http://<node-ip>:30300` (or `kubectl port-forward svc/grafana 3000:3000 -n monitoring`), default credentials `admin` / `admin`.
+  - The Prometheus datasource (`http://prometheus.monitoring.svc.cluster.local:9090`) is auto-provisioned via `grafana-datasources` ConfigMap.
+
+### Option B — Deploy via `kube-prometheus-stack` (Includes `kube-state-metrics`)
+
+```bash
+helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+helm repo update
+helm install monitoring prometheus-community/kube-prometheus-stack \
+  --namespace monitoring --create-namespace
+kubectl apply -f monitoring/servicemonitor.yaml
+```
+
+> **Note on `kube-state-metrics`**: `kube_pod_status_ready` requires `kube-state-metrics` (included in Option B). In Option A (minimal Prometheus + Grafana), use `up{job="food-ordering-spring"}` to verify backend availability if `kube-state-metrics` is not installed separately.
+
+---
+
+## 4. Importing the Grafana Dashboard
+
+1. Open Grafana (`http://localhost:3000` or NodePort `30300`) and sign in.
+2. Go to **Dashboards -> New -> Import**.
+3. Upload `grafana/food-ordering-dashboard.json`.
+4. Select your **Prometheus** datasource when prompted (`DS_PROMETHEUS`) and click **Import**.
+5. Confirm the dashboard title is **Food Ordering Application Performance** with all four panels:
+   - **Request Rate** (`reqps`)
+   - **P95 Response Latency** (`s`, with 1s threshold line)
+   - **HTTP 5xx Error Rate** (`reqps`)
+   - **Backend Pod Availability / Readiness** (`stat`)
+
+---
+
+## 5. PromQL Queries
+
+These queries match the Micrometer metrics exposed by Spring Boot 3.3.5 at `/actuator/prometheus` (with `http.server.requests` histogram buckets enabled) and `kube-state-metrics`:
+
+1. **HTTP Request Rate**
+   ```promql
+   sum(rate(http_server_requests_seconds_count[5m]))
+   ```
+   *Explanation*: Aggregates the per-second rate of all HTTP requests handled by Spring Boot over a 5-minute sliding window.
+
+2. **95th Percentile HTTP Response Latency**
+   ```promql
+   histogram_quantile(
+     0.95,
+     sum by (le) (
+       rate(http_server_requests_seconds_bucket[5m])
+     )
+   )
+   ```
+   *Explanation*: Computes the 95th percentile latency (in seconds) across all endpoints from `http_server_requests_seconds_bucket` histogram counters.
+
+3. **HTTP 5xx Error Rate**
+   ```promql
+   sum(rate(http_server_requests_seconds_count{status=~"5.."}[5m])) or vector(0)
+   ```
+   *Explanation*: Measures server-side 5xx errors per second. `or vector(0)` prevents empty graphs when no 5xx responses have occurred yet.
+
+4. **Backend Pod Availability / Readiness (`kube-state-metrics`)**
+   ```promql
+   sum(kube_pod_status_ready{namespace="food-ordering", pod=~"backend-.*", condition="true"})
+   ```
+   *Fallback without `kube-state-metrics`*: `up{job="food-ordering-spring"}` (reports `1` when Prometheus successfully scrapes `backend.food-ordering.svc.cluster.local:8080`).
+
+---
+
+## 6. Grafana Latency Alert Configuration
+
+Reference export: `grafana/alert-rule-p95-latency.json`
+
+- **Rule Name**: `High Backend P95 Latency (>1s)`
+- **Folder / Group**: `Food Ordering` / `food-ordering-alerts`
+- **Query A (PromQL)**:
+  ```promql
+  histogram_quantile(0.95, sum by (le) (rate(http_server_requests_seconds_bucket[5m])))
+    and on() (sum(rate(http_server_requests_seconds_count[5m])) > 0.01)
+  ```
+- **Reduce (`B`)**: `Last` of `A`
+- **Threshold (`C`)**: `B` **IS ABOVE** `1` (1 second)
+- **Evaluation interval**: `30s`
+- **Pending period (`for`)**: `2m` (2 consecutive minutes)
+- **Avoiding False Alerts on Idle Traffic**:
+  - `and on() (sum(rate(http_server_requests_seconds_count[5m])) > 0.01)` ensures the query only emits a value when request traffic exceeds `0.01 req/s`.
+  - Setting **Alert state if no data or all values are null** (`noDataState`) to **`OK`** guarantees that `0` traffic / `NaN` histogram windows stay `Normal` instead of firing falsely.
+
+---
+
+## 7. Verification Steps
+
+1. **Spring Boot Metrics Endpoint**
+   ```bash
+   kubectl port-forward svc/backend 8080:8080 -n food-ordering
+   curl -s http://localhost:8080/health
+   curl -s http://localhost:8080/actuator/prometheus | grep http_server_requests_seconds_bucket
+   ```
+   Confirm `http_server_requests_seconds_bucket` lines with `le="..."` are returned after hitting `/api/menu` or `/api/orders`.
+2. **Prometheus Target Status**
+   - Open Prometheus UI -> **Status -> Targets** and verify `food-ordering-spring` (`http://backend.food-ordering.svc.cluster.local:8080/actuator/prometheus`) is **`UP`**.
+   - Run the three PromQL queries under **Graph** after generating traffic:
+     ```bash
+     for i in $(seq 1 30); do curl -s http://localhost:8080/api/menu > /dev/null; done
+     ```
+3. **Grafana Dashboard & Alert Rule**
+   - Open **Food Ordering Application Performance** in Grafana and verify panels display live points.
+   - To verify the alert rule (`>1s` for `2m`) under a controlled test without altering production endpoints, you can temporarily lower the threshold or test against a controlled latency condition / simulated series in Grafana Alerting's **Preview** and evaluation state view, then restore `> 1` second and capture the `Firing` state screenshot.
+
+---
+
+## 8. Screenshots & Evidence Checklist
+
+- [ ] `docker build` and `docker push` outputs for `akashbhartii/food-ordering-backend:1.0` and `akashbhartii/food-ordering-frontend:1.0`
+- [ ] `kubectl get pods,svc,pvc,ingress -n food-ordering` showing `Running`/`Ready` and `Bound` PVC
+- [ ] Browser screenshot of Campus Eats UI loading `/api/menu` and placing a demo order (`POST /api/orders`)
+- [ ] `/actuator/prometheus` output showing `http_server_requests_seconds_count` and `http_server_requests_seconds_bucket`
+- [ ] Prometheus **Targets** page showing `food-ordering-spring` as `UP`
+- [ ] Prometheus **Graph** screenshots for Request Rate, P95 Latency, and 5xx Error Rate
+- [ ] Grafana **Food Ordering Application Performance** dashboard showing all panels with data
+- [ ] Grafana **Alert Rules** view showing `High Backend P95 Latency (>1s)` rule configuration and `Firing` evaluation status

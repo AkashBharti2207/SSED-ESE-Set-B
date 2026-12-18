@@ -1,0 +1,21 @@
+# Optional: Use this ServiceMonitor when deploying kube-prometheus-stack via Helm.
+# kube-prometheus-stack includes Prometheus, Grafana, and kube-state-metrics.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: food-ordering-backend
+  namespace: monitoring
+  labels:
+    release: monitoring
+    app: backend
+spec:
+  namespaceSelector:
+    matchNames:
+      - food-ordering
+  selector:
+    matchLabels:
+      app: backend
+  endpoints:
+    - port: http
+      path: /actuator/prometheus
+      interval: 15s
